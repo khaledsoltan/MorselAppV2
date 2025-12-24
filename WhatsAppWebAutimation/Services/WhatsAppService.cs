@@ -1071,27 +1071,123 @@ public class WhatsAppService : IWhatsAppService
             }
 
             attachButton.Click();
-            await Task.Delay(1000); // Wait for menu to appear
+            await Task.Delay(800); // Wait for menu to appear
 
-            // Determine media type from first attachment (all should be same type ideally)
+            // Determine media type from first attachment
             var firstAttachment = attachments.First();
+            var isDocument = firstAttachment.MediaType.Equals("document", StringComparison.OrdinalIgnoreCase);
 
-            // Click on the correct menu item based on media type
-            IWebElement? menuItem = null;
-            IWebElement fileInput;
-            if (firstAttachment.MediaType.Equals("document", StringComparison.OrdinalIgnoreCase))
+            var js = (IJavaScriptExecutor)driver;
+            IWebElement? fileInput = null;
+
+            // IMPORTANT: File inputs in WhatsApp Web are NOT in the menu dropdown
+            // They are hidden elsewhere in the DOM. We need to find them properly.
+
+            // Strategy 1: Try CSS selectors first (before clicking menu item)
+            var inputSelector = isDocument ? Selectors.DOCUMENT_INPUT : Selectors.IMAGE_VIDEO_INPUT;
+            try
             {
-                // Try to click Document menu item first
-                menuItem = await FindAndClickMenuItemAsync(driver, "Document");
-                await Task.Delay(500);
-                fileInput = driver.FindElement(By.CssSelector(Selectors.DOCUMENT_INPUT));
+                var inputs = driver.FindElements(By.CssSelector(inputSelector));
+                if (inputs.Count > 0)
+                {
+                    fileInput = inputs[0];
+                    _logger.LogInformation("Found file input with CSS selector: {Selector}", inputSelector);
+                }
             }
-            else
+            catch { }
+
+            // Strategy 2: Search entire document with JavaScript
+            if (fileInput == null)
             {
-                // Try to click Photos & videos menu item first
-                menuItem = await FindAndClickMenuItemAsync(driver, "Photos & videos");
+                _logger.LogDebug("CSS selector failed, searching with JavaScript...");
+
+                // Log all file inputs for debugging
+                var debugInfo = js.ExecuteScript(@"
+                    var inputs = document.querySelectorAll('input[type=""file""]');
+                    var info = 'Total: ' + inputs.length + '. ';
+                    for (var i = 0; i < inputs.length; i++) {
+                        var inp = inputs[i];
+                        info += '[' + i + '] accept=""' + (inp.accept || 'none') + '"", visible=' + (inp.offsetParent !== null) + '; ';
+                    }
+                    return info;
+                ") as string;
+                _logger.LogInformation("File inputs found: {Info}", debugInfo);
+
+                // Find file input by accept attribute
+                var exactAccept = isDocument ? "*" : "image/*,video/mp4,video/3gpp,video/quicktime";
+                fileInput = js.ExecuteScript(@"
+                    var targetAccept = arguments[0];
+                    var inputs = document.querySelectorAll('input[type=""file""]');
+                    for (var i = 0; i < inputs.length; i++) {
+                        if (inputs[i].accept === targetAccept) return inputs[i];
+                    }
+                    return null;
+                ", exactAccept) as IWebElement;
+
+                if (fileInput != null)
+                {
+                    _logger.LogInformation("Found file input via JavaScript (accept={Accept})", exactAccept);
+                }
+            }
+
+            // Strategy 3: Click menu item to trigger file input creation, then intercept
+            if (fileInput == null)
+            {
+                _logger.LogWarning("File input not found. Clicking menu item to trigger creation...");
+
+                // Find and click the appropriate menu item using JavaScript to prevent file dialog
+                var menuItemText = isDocument ? "Document" : "Photos";
+                js.ExecuteScript(@"
+                    // Block the native file dialog by intercepting clicks on file inputs
+                    var originalClick = HTMLInputElement.prototype.click;
+                    HTMLInputElement.prototype.click = function() {
+                        if (this.type === 'file') {
+                            console.log('Blocked file input click');
+                            return;
+                        }
+                        return originalClick.apply(this, arguments);
+                    };
+
+                    // Find and click menu item
+                    var menuText = arguments[0];
+                    var menuItems = document.querySelectorAll('li[role=""button""]');
+                    for (var i = 0; i < menuItems.length; i++) {
+                        if (menuItems[i].textContent.includes(menuText)) {
+                            menuItems[i].click();
+                            break;
+                        }
+                    }
+
+                    // Restore original click after short delay
+                    setTimeout(function() {
+                        HTMLInputElement.prototype.click = originalClick;
+                    }, 500);
+                ", menuItemText);
+
                 await Task.Delay(500);
-                fileInput = driver.FindElement(By.CssSelector(Selectors.IMAGE_VIDEO_INPUT));
+
+                // Now search for file input again
+                var exactAccept = isDocument ? "*" : "image/*,video/mp4,video/3gpp,video/quicktime";
+                fileInput = js.ExecuteScript(@"
+                    var targetAccept = arguments[0];
+                    var inputs = document.querySelectorAll('input[type=""file""]');
+                    for (var i = 0; i < inputs.length; i++) {
+                        if (inputs[i].accept === targetAccept) return inputs[i];
+                    }
+                    // Fallback: return any file input
+                    if (inputs.length > 0) return inputs[0];
+                    return null;
+                ", exactAccept) as IWebElement;
+
+                if (fileInput != null)
+                {
+                    _logger.LogInformation("Found file input after menu click");
+                }
+            }
+
+            if (fileInput == null)
+            {
+                throw new InvalidOperationException($"Could not find file input for {(isDocument ? "document" : "image/video")} upload. WhatsApp Web structure may have changed.");
             }
 
             // Send ALL file paths at once (multiple files separated by newline)
@@ -1107,7 +1203,7 @@ public class WhatsAppService : IWhatsAppService
             {
                 _logger.LogInformation("Adding caption to attachments: {Caption}", caption);
 
-                var js = (IJavaScriptExecutor)driver;
+                var jsExecutor = (IJavaScriptExecutor)driver;
                 IWebElement? captionInput = null;
 
                 // Find caption input
@@ -1143,7 +1239,7 @@ public class WhatsAppService : IWhatsAppService
                     await Task.Delay(500);
 
                     // Use JavaScript for full Unicode/emoji support
-                    js.ExecuteScript(@"
+                    jsExecutor.ExecuteScript(@"
                         var element = arguments[0];
                         var text = arguments[1];
                         element.focus();
@@ -1401,23 +1497,77 @@ public class WhatsAppService : IWhatsAppService
             }
 
             attachButton.Click();
-            await Task.Delay(1000); // Wait for menu to appear
+            await Task.Delay(800); // Wait for menu to appear
 
-            // Click on the correct menu item based on media type
-            IWebElement fileInput;
-            if (attachment.MediaType.Equals("document", StringComparison.OrdinalIgnoreCase))
+            var isDocument = attachment.MediaType.Equals("document", StringComparison.OrdinalIgnoreCase);
+            var js = (IJavaScriptExecutor)driver;
+            IWebElement? fileInput = null;
+
+            // Strategy 1: Try CSS selectors first
+            var inputSelector = isDocument ? Selectors.DOCUMENT_INPUT : Selectors.IMAGE_VIDEO_INPUT;
+            try
             {
-                // Click Document menu item first
-                await FindAndClickMenuItemAsync(driver, "Document");
-                await Task.Delay(500);
-                fileInput = driver.FindElement(By.CssSelector(Selectors.DOCUMENT_INPUT));
+                var inputs = driver.FindElements(By.CssSelector(inputSelector));
+                if (inputs.Count > 0)
+                {
+                    fileInput = inputs[0];
+                    _logger.LogInformation("Found file input with CSS selector");
+                }
             }
-            else
+            catch { }
+
+            // Strategy 2: JavaScript search
+            if (fileInput == null)
             {
-                // Click Photos & videos menu item first
-                await FindAndClickMenuItemAsync(driver, "Photos & videos");
+                var exactAccept = isDocument ? "*" : "image/*,video/mp4,video/3gpp,video/quicktime";
+                fileInput = js.ExecuteScript(@"
+                    var targetAccept = arguments[0];
+                    var inputs = document.querySelectorAll('input[type=""file""]');
+                    for (var i = 0; i < inputs.length; i++) {
+                        if (inputs[i].accept === targetAccept) return inputs[i];
+                    }
+                    return null;
+                ", exactAccept) as IWebElement;
+            }
+
+            // Strategy 3: Click menu item with blocked file dialog
+            if (fileInput == null)
+            {
+                var menuItemText = isDocument ? "Document" : "Photos";
+                js.ExecuteScript(@"
+                    var originalClick = HTMLInputElement.prototype.click;
+                    HTMLInputElement.prototype.click = function() {
+                        if (this.type === 'file') return;
+                        return originalClick.apply(this, arguments);
+                    };
+                    var menuText = arguments[0];
+                    var menuItems = document.querySelectorAll('li[role=""button""]');
+                    for (var i = 0; i < menuItems.length; i++) {
+                        if (menuItems[i].textContent.includes(menuText)) {
+                            menuItems[i].click();
+                            break;
+                        }
+                    }
+                    setTimeout(function() { HTMLInputElement.prototype.click = originalClick; }, 500);
+                ", menuItemText);
+
                 await Task.Delay(500);
-                fileInput = driver.FindElement(By.CssSelector(Selectors.IMAGE_VIDEO_INPUT));
+
+                var exactAccept = isDocument ? "*" : "image/*,video/mp4,video/3gpp,video/quicktime";
+                fileInput = js.ExecuteScript(@"
+                    var targetAccept = arguments[0];
+                    var inputs = document.querySelectorAll('input[type=""file""]');
+                    for (var i = 0; i < inputs.length; i++) {
+                        if (inputs[i].accept === targetAccept) return inputs[i];
+                    }
+                    if (inputs.length > 0) return inputs[0];
+                    return null;
+                ", exactAccept) as IWebElement;
+            }
+
+            if (fileInput == null)
+            {
+                throw new InvalidOperationException($"Could not find file input for {(isDocument ? "document" : "image/video")} upload");
             }
 
             // Send file path to input (upload file)
@@ -1434,7 +1584,7 @@ public class WhatsAppService : IWhatsAppService
 
                 try
                 {
-                    var js = (IJavaScriptExecutor)driver;
+                    // js already declared above
                     IWebElement? captionInput = null;
 
                     // Method 1: Find the p.selectable-text.copyable-text element directly
